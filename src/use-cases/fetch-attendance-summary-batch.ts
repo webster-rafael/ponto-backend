@@ -37,11 +37,11 @@ export class FetchAttendanceSummaryBatchUseCase {
         const paddedTo = new Date(`${toDate}T00:00:00.000Z`)
         paddedTo.setUTCDate(paddedTo.getUTCDate() + PADDING_DAYS + 1)
 
-        const [users, records, justifications] = await Promise.all([
+        const [users, records, justifications, holidays] = await Promise.all([
             prisma.user.findMany({
                 where: { id: { in: userIds } },
                 select: {
-                    id: true, work_scale: true, work_start_date: true,
+                    id: true, company_id: true, work_scale: true, work_start_date: true,
                     entry_time: true, lunch_start: true, lunch_end: true, exit_time: true,
                     does_overtime: true,
                 },
@@ -50,8 +50,17 @@ export class FetchAttendanceSummaryBatchUseCase {
                 where: { user_id: { in: userIds }, timestamp: { gte: paddedFrom, lte: paddedTo } },
                 orderBy: { timestamp: "asc" },
             }),
+            // Atestado de vários dias começa antes do intervalo e termina dentro dele:
+            // por isso também entra quem tem end_date dentro da janela.
             prisma.justification.findMany({
-                where: { user_id: { in: userIds }, date: { gte: paddedFrom, lte: paddedTo } },
+                where: {
+                    user_id: { in: userIds },
+                    date: { lte: paddedTo },
+                    OR: [{ date: { gte: paddedFrom } }, { end_date: { gte: paddedFrom } }],
+                },
+            }),
+            prisma.holiday.findMany({
+                where: { date: { gte: paddedFrom, lte: paddedTo } },
             }),
         ])
 
@@ -86,7 +95,18 @@ export class FetchAttendanceSummaryBatchUseCase {
                     overtime_minutes: r.overtime_minutes,
                     overtime_justification_status: r.overtime_justification_status,
                 })),
-                justifications: (justificationsByUser.get(user.id) ?? []).map((j) => ({ date: j.date, status: j.status })),
+                justifications: (justificationsByUser.get(user.id) ?? []).map((j) => ({
+                    date: j.date,
+                    status: j.status,
+                    reason: j.reason,
+                    endDate: j.end_date,
+                    startTime: j.start_time,
+                    endTime: j.end_time,
+                })),
+                // Feriado sem empresa vale pra todas; com empresa, só pra quem é dela.
+                holidays: holidays
+                    .filter((h) => h.company_id === null || h.company_id === user.company_id)
+                    .map((h) => ({ date: h.date, name: h.name })),
                 config: {
                     workScale: user.work_scale,
                     workStartDate: user.work_start_date,

@@ -1,4 +1,5 @@
-import { diffInCuiabaCalendarDays, parseHHMM, toCuiabaDateKey } from "./cuiaba-time";
+import { cuiabaInstant, diffInCuiabaCalendarDays, parseHHMM, toCuiabaDateKey } from "./cuiaba-time";
+import { DEVIATION_LABELS } from "./deviation-labels";
 import { computeIsRestDay } from "./rest-day";
 import { EmployeeScheduleConfig, hasLunch, TOLERANCE_MINUTES } from "./scale-config";
 import { groupIntoShifts, Shift, ShiftRecord } from "./shift-grouping";
@@ -22,6 +23,23 @@ export interface DaySummaryTimeRecord {
 export interface DaySummaryJustification {
     date: Date;
     status: string;
+    reason?: string | null;
+    /** Último dia coberto (atestado de vários dias). Sem ele, cobre só `date`. */
+    endDate?: Date | null;
+    /** Atestado parcial: horário "HH:MM" coberto em cada dia do período. */
+    startTime?: string | null;
+    endTime?: string | null;
+}
+
+export interface DaySummaryHoliday {
+    date: Date;
+    name: string;
+}
+
+export interface JustifiedAbsence {
+    partial: boolean;
+    startTime: string | null;
+    endTime: string | null;
 }
 
 export interface PendingItem {
@@ -39,6 +57,47 @@ export interface DaySummary {
     extraMinutes: number;
     balanceMinutes: number;
     pendingJustifications: PendingItem[];
+    /** Dia marcado no Calendário de feriados (conta como folga: não dá falta e o que for trabalhado vira extra). */
+    isHoliday: boolean;
+    holidayName: string | null;
+    /** Atestado/falta justificada APROVADA cobrindo este dia (inteiro ou só algumas horas). */
+    justifiedAbsence: JustifiedAbsence | null;
+}
+
+/**
+ * Justification.date (e end_date / Holiday.date) é gravado como meia-noite UTC do
+ * dia pretendido — a chave do dia é a parte de data em UTC, SEM converter pra
+ * Cuiabá (converter joga pra 20h do dia anterior e a justificativa nunca casava
+ * com o dia certo).
+ */
+function dateOnlyKey(date: Date): string {
+    return date.toISOString().slice(0, 10);
+}
+
+const DEVIATION_REASON_PREFIXES = Object.values(DEVIATION_LABELS).map((label) => `${label} `);
+
+/** Justificativa de desvio de horário (atraso etc.) usa a mesma tabela, mas não é falta/atestado. */
+function isScheduleDeviationReason(reason: string | null | undefined): boolean {
+    if (!reason) return false;
+    return DEVIATION_REASON_PREFIXES.some((prefix) => reason.startsWith(prefix));
+}
+
+function findJustifiedAbsence(justifications: DaySummaryJustification[], dateKey: string): JustifiedAbsence | null {
+    let partial: JustifiedAbsence | null = null;
+    for (const j of justifications) {
+        if (j.status !== "APPROVED" || isScheduleDeviationReason(j.reason)) continue;
+        const startKey = dateOnlyKey(j.date);
+        const endKey = j.endDate ? dateOnlyKey(j.endDate) : startKey;
+        if (dateKey < startKey || dateKey > endKey) continue;
+        const hasTimes = !!(j.startTime && j.endTime && parseHHMM(j.startTime) && parseHHMM(j.endTime));
+        if (!hasTimes) return { partial: false, startTime: null, endTime: null };
+        partial ??= { partial: true, startTime: j.startTime!, endTime: j.endTime! };
+    }
+    return partial;
+}
+
+function overlapMs(aStart: number, aEnd: number, bStart: number, bEnd: number): number {
+    return Math.max(0, Math.min(aEnd, bEnd) - Math.max(aStart, bStart));
 }
 
 function isBeforeWorkStart(config: Pick<EmployeeScheduleConfig, "workStartDate">, dateKey: string): boolean {
@@ -47,7 +106,7 @@ function isBeforeWorkStart(config: Pick<EmployeeScheduleConfig, "workStartDate">
 }
 
 function isDayJustifiedApproved(justifications: DaySummaryJustification[], dateKey: string): boolean {
-    return justifications.some((j) => toCuiabaDateKey(j.date) === dateKey && j.status === "APPROVED");
+    return justifications.some((j) => dateOnlyKey(j.date) === dateKey && j.status === "APPROVED");
 }
 
 function isRecordApproved(record: DaySummaryTimeRecord, dayJustifiedApproved: boolean): boolean {
@@ -175,8 +234,15 @@ export function buildDaySummaries(params: {
     records: DaySummaryTimeRecord[];
     justifications: DaySummaryJustification[];
     config: EmployeeScheduleConfig;
+    /** Feriados que valem pra este colaborador (os de todas as empresas + os da empresa dele). */
+    holidays?: DaySummaryHoliday[];
 }): DaySummary[] {
     const { fromDateKey, toDateKey, records, justifications, config } = params;
+    const holidayByDateKey = new Map<string, string>();
+    for (const h of params.holidays ?? []) {
+        const key = dateOnlyKey(h.date);
+        if (!holidayByDateKey.has(key)) holidayByDateKey.set(key, h.name);
+    }
 
     const shiftRecords: ShiftRecord[] = records.map((r) => ({ id: r.id, type: r.type, timestamp: r.timestamp }));
     const shifts = groupIntoShifts(shiftRecords, config);
@@ -198,12 +264,14 @@ export function buildDaySummaries(params: {
     // ponto certinho (bug real: 5x2 com 1h15 de almoço aparecia com -1h15 de saldo
     // mesmo tendo cumprido a jornada inteira).
     let lunchDurationMinutes = 0;
+    let lunchStartMinutes: number | null = null;
+    let lunchEndMinutes: number | null = null;
     if (hasLunch(config)) {
         const lunchStartHHMM = config.lunchStart ? parseHHMM(config.lunchStart) : null;
         const lunchEndHHMM = config.lunchEnd ? parseHHMM(config.lunchEnd) : null;
         if (lunchStartHHMM && lunchEndHHMM) {
-            const lunchStartMinutes = lunchStartHHMM.hours * 60 + lunchStartHHMM.minutes;
-            const lunchEndMinutes = lunchEndHHMM.hours * 60 + lunchEndHHMM.minutes;
+            lunchStartMinutes = lunchStartHHMM.hours * 60 + lunchStartHHMM.minutes;
+            lunchEndMinutes = lunchEndHHMM.hours * 60 + lunchEndHHMM.minutes;
             lunchDurationMinutes = Math.max(0, lunchEndMinutes - lunchStartMinutes);
         }
     }
@@ -216,8 +284,11 @@ export function buildDaySummaries(params: {
         const dayIntervals = dayShifts.flatMap((s) => buildWorkedIntervals(s.records));
         const total = totalWorkedMinutes(dayIntervals);
 
-        const restDay = computeIsRestDay(config, cursor);
+        const holidayName = holidayByDateKey.get(dateKey) ?? null;
+        // Feriado conta como folga: não gera falta e o que for trabalhado vira extra.
+        const restDay = computeIsRestDay(config, cursor) || holidayName !== null;
         const beforeStart = isBeforeWorkStart(config, dateKey);
+        const justifiedAbsence = restDay ? null : findJustifiedAbsence(justifications, dateKey);
 
         let normalMinutes = 0;
         let extraMinutes = 0;
@@ -261,6 +332,32 @@ export function buildDaySummaries(params: {
                 const contractedMinutes = computeContractedMinutes(windowStart, windowEnd, lunchDurationMinutes);
                 balanceMinutes = normalMinutes + extraMinutes - contractedMinutes;
             }
+
+            // Atestado aprovado abona: o dia inteiro não desconta nada; o parcial
+            // devolve as horas do atestado que caem dentro da jornada (fora o almoço).
+            if (justifiedAbsence && balanceMinutes < 0) {
+                if (!justifiedAbsence.partial) {
+                    balanceMinutes = 0;
+                } else {
+                    const base = new Date(`${dateKey}T00:00:00.000Z`).getTime() + 4 * 60 * 60 * 1000;
+                    const s = parseHHMM(justifiedAbsence.startTime!)!;
+                    const e = parseHHMM(justifiedAbsence.endTime!)!;
+                    const absStart = base + (s.hours * 60 + s.minutes) * 60000;
+                    let absEnd = base + (e.hours * 60 + e.minutes) * 60000;
+                    if (absEnd <= absStart) absEnd += 24 * 60 * 60000;
+                    let coveredMs = overlapMs(absStart, absEnd, windowStart, windowEnd);
+                    if (lunchStartMinutes != null && lunchEndMinutes != null) {
+                        coveredMs -= overlapMs(
+                            absStart,
+                            absEnd,
+                            base + lunchStartMinutes * 60000,
+                            base + lunchEndMinutes * 60000
+                        );
+                    }
+                    const coveredMinutes = Math.max(0, coveredMs) / 60000;
+                    balanceMinutes = Math.min(0, balanceMinutes + coveredMinutes);
+                }
+            }
         }
 
         summaries.push({
@@ -272,6 +369,9 @@ export function buildDaySummaries(params: {
             extraMinutes,
             balanceMinutes,
             pendingJustifications: buildPendingItems(dayRecordEntities),
+            isHoliday: holidayName !== null,
+            holidayName,
+            justifiedAbsence,
         });
     }
 

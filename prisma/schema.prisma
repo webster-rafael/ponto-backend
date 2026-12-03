@@ -21,6 +21,7 @@ model Company {
   longitude   Float?
   users       User[]
   work_posts  WorkPost[]
+  holidays    Holiday[]
 
   @@map("companies")
   @@schema("public")
@@ -260,10 +261,59 @@ model Justification {
   file_url   String
   status     JustificationStatus @default(PENDING)
   reason     String?
+  /// Último dia coberto (atestado de vários dias). Nulo = só `date`.
+  end_date   DateTime?
+  /// Atestado parcial: horário "HH:MM" coberto em cada dia. Nulo = dia inteiro.
+  start_time String?
+  end_time   String?
   created_at DateTime            @default(now())
   user       User                @relation(fields: [user_id], references: [id])
 
   @@map("justifications")
+  @@schema("public")
+}
+
+/// Feriado ou dia sem expediente marcado no Calendário do painel.
+/// company_id nulo = vale pra todas as empresas.
+model Holiday {
+  id         String   @id @default(uuid())
+  date       DateTime
+  name       String
+  company_id String?
+  company    Company? @relation(fields: [company_id], references: [id], onDelete: Cascade)
+  created_by String?
+  created_at DateTime @default(now())
+
+  @@index([date])
+  @@map("holidays")
+  @@schema("public")
+}
+
+/// Registro de auditoria: quem fez o quê, quando, de qual IP, e o antes/depois.
+model AuditLog {
+  id               String   @id @default(uuid())
+  created_at       DateTime @default(now())
+  /// ADMIN (painel), COLABORADOR (app) ou SISTEMA
+  actor_type       String
+  actor_id         String?
+  actor_name       String?
+  actor_email      String?
+  ip               String?
+  user_agent       String?
+  /// ex.: ponto.criar, ponto.alterar_horario, colaborador.alterar_senha
+  action           String
+  entity           String?
+  entity_id        String?
+  target_user_id   String?
+  target_user_name String?
+  before           Json?
+  after            Json?
+  details          String?
+
+  @@index([created_at])
+  @@index([target_user_id])
+  @@index([actor_id])
+  @@map("audit_logs")
   @@schema("public")
 }
 
